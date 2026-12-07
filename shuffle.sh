@@ -27,6 +27,10 @@ SCRIPT_DIR=$(resolve_dir "${BASH_SOURCE[0]}")
 
 DRY_RUN=0
 DO_QUEUE=0
+ALL_VERSIONS=0
+VB_BASE=
+VB_TAG=
+VERSION_PICK=
 HELP=0
 FALLBACK=convert
 DEVICE_FLAG=
@@ -99,8 +103,14 @@ Options:
   --device NAME         e5500, e6540, child, pixel, generic, or an id you added
   --fallback POLICY     convert (default), queue, or skip
   --convert-queue       make cached H.264 copies of everything in the queue
+  --all-versions        play every version of a title (default: one per title)
   --dry-run             print the detected machine, the profile, and the plan
   --help                show this help
+
+One version per title: files named like 03GetBack4k.webm, 03GetBack1080.mp4 and
+03GetBack720.mp4 (or an untagged legacy 03GetBack.mp4) are one title. Only the
+tallest version this device's profile allows is played, then the next lower one.
+webm and mp4 pick among their own type. Use --all-versions to turn this off.
 
 Fallback, when a video is too heavy for this machine:
   convert   make a lighter H.264 copy now (can take several minutes) and play it
@@ -544,6 +554,7 @@ collect_files() {
     [[ $base == .* ]] && continue
     ext=${base##*.}
     [[ $base == "$ext" ]] && continue
+    [[ $base == *.partial.* || $base == *.tmp ]] && continue
     ext=${ext,,}
     matched=0
     for e in "${EXTS[@]}"; do
@@ -556,6 +567,89 @@ collect_files() {
       FILES+=("$f")
     fi
   done < <(find "$SEARCH_ROOT" -type f ! -path '*/.*/*' -print0)
+}
+
+# Versions of one title share a base name and end in a resolution tag:
+#   03GetBack4k.webm  03GetBack1080.mp4  03GetBack720.mp4
+# A name with no tag (a legacy copy like 03GetBack.mp4) is its own base, so it
+# is matched to tagged versions only when the base names are identical.
+version_base() {
+  local stem=$1
+  if [[ $stem =~ ^(.+)(4k|1080|720|480|360)$ ]]; then
+    VB_BASE=${BASH_REMATCH[1]}
+    VB_TAG=${BASH_REMATCH[2]}
+  else
+    VB_BASE=$stem
+    VB_TAG=
+  fi
+}
+
+# From the files of one title (arguments), pick the single version to play:
+# the tallest one this profile allows (H.264 mp4 wins a tie against other
+# codecs), else the shortest one, which the fallback policy will then handle.
+# Sets VERSION_PICK.
+pick_version() {
+  local f ext score low_score low_best=0 best_fit_score=-1 best_fit= low=
+  VERSION_PICK=$1
+  if (( $# < 2 )); then
+    return 0
+  fi
+  for f in "$@"; do
+    probe_video "$f" || continue
+    ext=${f##*.}
+    ext=${ext,,}
+    score=$(( PROBE_H * 2 ))
+    low_score=$(( PROBE_H * 2 + 1 ))
+    if [[ $ext == mp4 || $ext == m4v ]]; then
+      score=$(( score + 1 ))
+      low_score=$(( PROBE_H * 2 ))
+    fi
+    if stream_rejection "$PROBE_CODEC" "$PROBE_W" "$PROBE_H" "$PROBE_BR" "$PROBE_PIX" >/dev/null; then
+      if (( score > best_fit_score )); then
+        best_fit_score=$score
+        best_fit=$f
+      fi
+    elif [[ -z $low ]] || (( low_score < low_best )); then
+      low_best=$low_score
+      low=$f
+    fi
+  done
+  if [[ -n $best_fit ]]; then
+    VERSION_PICK=$best_fit
+  elif [[ -n $low ]]; then
+    VERSION_PICK=$low
+  fi
+}
+
+# Keep one file per title. Skipped with --all-versions.
+select_versions() {
+  local f dir base stem key g
+  local -a keys=() picked=() members=()
+  local -A groups=()
+  local sep=$'\x1f'
+  for f in "${FILES[@]}"; do
+    dir=${f%/*}
+    base=${f##*/}
+    stem=${base%.*}
+    version_base "$stem"
+    key="$dir/$VB_BASE"
+    if [[ -z ${groups[$key]+x} ]]; then
+      keys+=("$key")
+      groups[$key]=$f
+    else
+      groups[$key]+="$sep$f"
+    fi
+  done
+  for key in "${keys[@]}"; do
+    g=${groups[$key]}
+    IFS=$sep read -r -a members <<<"$g"
+    pick_version "${members[@]}"
+    picked+=("$VERSION_PICK")
+    if (( DRY_RUN && ${#members[@]} > 1 )); then
+      printf 'VERSION\t%s\t%s\tof %s\n' "$(relpath "$VERSION_PICK")" "$(relpath "${members[0]}")" "${#members[@]}"
+    fi
+  done
+  FILES=("${picked[@]}")
 }
 
 shuffle_files() {
@@ -1024,6 +1118,10 @@ parse_args() {
         DO_QUEUE=1
         shift
         ;;
+      --all-versions)
+        ALL_VERSIONS=1
+        shift
+        ;;
       --device)
         if [[ $# -lt 2 ]]; then
           die "--device needs a name (e5500, e6540, child, pixel, or generic)"
@@ -1162,6 +1260,9 @@ main() {
   fi
 
   collect_files
+  if [[ $PLAY_KIND == video && $ALL_VERSIONS == 0 ]] && ((${#FILES[@]} > 1)); then
+    select_versions
+  fi
   if ((${#FILES[@]} == 0)); then
     echo "No $TYPE files under $SEARCH_ROOT."
     if (( DRY_RUN )); then

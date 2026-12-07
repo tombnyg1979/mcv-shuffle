@@ -268,3 +268,21 @@ Regenerate the tiny test clips and run the checks (needs ffmpeg and shellcheck):
 ```
 bash tests/run-tests.sh
 ```
+
+## One version per title
+
+When a title exists in several resolutions, shuffle.sh plays only one of them.
+Files are named `NNTitle<tag>.<ext>`, where the tag is the real picture height
+(`4k`, `1080`, `720`, `480`, `360`), for example:
+
+    03GetBack4k.webm
+    03GetBack1080.mp4
+    03GetBack720.mp4
+
+An untagged legacy copy with the same base name (`03GetBack.mp4`) counts as the
+same title. For each title the script probes every version and plays the tallest
+one the device profile allows (codec height limit, bitrate, 10-bit), preferring
+H.264 mp4 on a tie. If none fits, the shortest version goes to the fallback
+policy (convert, queue, or skip). `webm` picks among webm files only, `mp4`
+among mp4 and m4v only, `video` among everything. Files ending in `.partial.*`
+or `.tmp` are ignored. `--all-versions` turns the picker off.
